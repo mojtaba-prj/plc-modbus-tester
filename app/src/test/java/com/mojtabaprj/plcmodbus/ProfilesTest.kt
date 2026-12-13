@@ -74,7 +74,7 @@ class ProfilesTest {
             autoRefresh = false,
             tags = mapOf(tagKey(TagArea.IR, 32) to tag),
             monitorTags = listOf(
-                MonitorTag("دمای کوره", MonitorArea.IR, 32, "Int", "%IW64"),
+                MonitorTag("دمای کوره", MonitorArea.IR, 32, "Int", "%IW64", slot = "1", channel = "5"),
                 MonitorTag("پمپ", MonitorArea.COIL, 32, "Bool", "%Q4.0"),
             ),
         )
@@ -90,6 +90,8 @@ class ProfilesTest {
         assertEquals("دمای کوره", restored.monitorTags[0].name)
         assertEquals(MonitorArea.IR, restored.monitorTags[0].area)
         assertEquals(32, restored.monitorTags[0].address)
+        assertEquals("1", restored.monitorTags[0].slot)
+        assertEquals("5", restored.monitorTags[0].channel)
         assertEquals("Q4.0", restored.addresses.coilBase)
         assertEquals(32, restored.addresses.irStart)
         assertEquals(5, restored.addresses.hrStart)

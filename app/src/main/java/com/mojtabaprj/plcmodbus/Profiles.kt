@@ -113,6 +113,8 @@ object ProfilesJson {
                         put("address", tag.address)
                         put("dataType", tag.dataType)
                         put("source", tag.source)
+                        put("slot", tag.slot)
+                        put("channel", tag.channel)
                     },
                 )
             }
@@ -161,6 +163,8 @@ object ProfilesJson {
                     address = address,
                     dataType = t.optString("dataType", "Word"),
                     source = t.optString("source"),
+                    slot = t.optString("slot"),
+                    channel = t.optString("channel"),
                 )
             }.distinctBy { "${it.area.name}:${it.address}" }
             PlcProfile(

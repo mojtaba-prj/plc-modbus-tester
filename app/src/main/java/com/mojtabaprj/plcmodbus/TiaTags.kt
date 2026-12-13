@@ -15,6 +15,8 @@ data class MonitorTag(
     val address: Int,
     val dataType: String = "Word",
     val source: String = "",
+    val slot: String = "",
+    val channel: String = "",
 ) {
     val isDoubleWord: Boolean
         get() = isDoubleWordTypeName(dataType)
@@ -137,7 +139,16 @@ fun monitorTagAddressLabel(tag: MonitorTag): String {
         MonitorArea.IR -> "IR ${tag.address}"
         MonitorArea.HR -> "HR ${tag.address}"
     }
-    return "$siemens • $modbus"
+    val slotChannel = buildList {
+        if (tag.slot.isNotBlank()) add("Slot ${tag.slot}")
+        if (tag.channel.isNotBlank()) {
+            val channel = tag.channel.trim()
+            add(if (channel.startsWith("CH", ignoreCase = true)) channel else "CH $channel")
+        }
+    }
+    return listOf(siemens, modbus, slotChannel.joinToString(" • "))
+        .filter { it.isNotBlank() }
+        .joinToString(" • ")
 }
 
 fun decodeMonitorTag(
@@ -296,6 +307,20 @@ object TiaTagParser {
             keywords.any { normalized.contains(it) }
         }
 
+    private fun findSlotColumn(header: List<String>): Int =
+        header.indexOfFirst { cell ->
+            val normalized = normalizeHeader(cell)
+            normalized.contains("slot") || normalized.contains("اسلات")
+        }
+
+    private fun findChannelColumn(header: List<String>): Int =
+        header.indexOfFirst { cell ->
+            val normalized = normalizeHeader(cell)
+            normalized == "ch" || normalized.startsWith("ch ") || normalized.startsWith("ch(") ||
+                normalized.startsWith("ch.") || normalized.contains("channel") ||
+                normalized.contains("کانال")
+        }
+
     private fun parseRows(rows: List<List<String>>): TagTableParseResult {
         val headerIndex = rows.indexOfFirst { row ->
             findColumn(row, NAME_KEYWORDS) >= 0 && findColumn(row, ADDRESS_KEYWORDS) >= 0
@@ -307,6 +332,8 @@ object TiaTagParser {
         val nameIndex = findColumn(header, NAME_KEYWORDS)
         val addressIndex = findColumn(header, ADDRESS_KEYWORDS)
         val typeIndex = findColumn(header, TYPE_KEYWORDS)
+        val slotIndex = findSlotColumn(header)
+        val channelIndex = findChannelColumn(header)
 
         val skipped = mutableListOf<String>()
         val tags = LinkedHashMap<String, MonitorTag>()
@@ -331,6 +358,8 @@ object TiaTagParser {
                 address = address,
                 dataType = dataType,
                 source = rawAddress,
+                slot = row.getOrNull(slotIndex)?.trim().orEmpty(),
+                channel = row.getOrNull(channelIndex)?.trim().orEmpty(),
             )
         }
         return TagTableParseResult(tags.values.toList(), skipped)

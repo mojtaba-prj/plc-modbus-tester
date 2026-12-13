@@ -112,6 +112,58 @@ class TiaTagsTest {
     }
 
     @Test
+    fun parsesSlotAndChannelColumnsWhenPresent() {
+        val csv = listOf(
+            "Name;Path;Data type;Logical address;Slot;CH;Comment",
+            "EMG;;Bool;%I0.0;1;0;",
+            "TT4-Dn300;;Int;%IW112;2;CH5;",
+        ).joinToString("\n")
+
+        val result = TiaTagParser.parseCsv(csv).getOrThrow()
+
+        assertEquals(2, result.tags.size)
+        assertEquals("1", result.tags[0].slot)
+        assertEquals("0", result.tags[0].channel)
+        assertEquals("2", result.tags[1].slot)
+        assertEquals("CH5", result.tags[1].channel)
+    }
+
+    @Test
+    fun emptiesSlotAndChannelWhenColumnsMissing() {
+        val csv = listOf(header, "Motor;;Bool;%Q4.0;").joinToString("\n")
+
+        val tag = TiaTagParser.parseCsv(csv).getOrThrow().tags.single()
+
+        assertEquals("", tag.slot)
+        assertEquals("", tag.channel)
+    }
+
+    @Test
+    fun includesSlotAndChannelInAddressLabel() {
+        val tag = MonitorTag(
+            "EMG",
+            MonitorArea.DI,
+            0,
+            "Bool",
+            "%I0.0",
+            slot = "1",
+            channel = "0",
+        )
+        assertEquals("%I0.0 • DI 0 • Slot 1 • CH 0", monitorTagAddressLabel(tag))
+
+        val channelWithPrefix = MonitorTag(
+            "TT4",
+            MonitorArea.IR,
+            56,
+            "Int",
+            "%IW112",
+            slot = "2",
+            channel = "CH5",
+        )
+        assertEquals("%IW112 • IR 56 • Slot 2 • CH5", monitorTagAddressLabel(channelWithPrefix))
+    }
+
+    @Test
     fun parsesTiaNamespacedXlsxWithSheetPart() {
         val bytes = buildNamespacedXlsx(
             listOf(
