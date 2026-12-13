@@ -51,13 +51,29 @@ fun StatusDot(active: Boolean, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun LedDot(on: Boolean, modifier: Modifier = Modifier) {
+fun LedDot(on: Boolean, offColor: Color = LedOffColor, modifier: Modifier = Modifier) {
     Box(
         modifier
             .size(14.dp)
             .clip(CircleShape)
-            .background(if (on) ConnectedGreen else LedOffColor)
+            .background(if (on) ConnectedGreen else offColor)
             .border(1.dp, if (on) ConnectedGreen else MaterialTheme.colorScheme.outline, CircleShape),
+    )
+}
+
+/** Green when the input is 1, red when 0, gray while the value is unknown. */
+@Composable
+fun InputStateDot(value: String?, modifier: Modifier = Modifier) {
+    val color = when (value) {
+        "1" -> ConnectedGreen
+        "0" -> InputOffRed
+        else -> DisconnectedGray
+    }
+    Box(
+        modifier
+            .size(12.dp)
+            .clip(CircleShape)
+            .background(color),
     )
 }
 
@@ -135,7 +151,7 @@ fun DiscreteInputRow(address: Int, value: Boolean) {
             .padding(horizontal = 4.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LedDot(on = value)
+        LedDot(on = value, offColor = InputOffRed)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(

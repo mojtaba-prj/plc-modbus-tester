@@ -11,6 +11,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 val ConnectedGreen = Color(0xFF5EEA8C)
+val InputOffRed = Color(0xFFFF5A5A)
 val DisconnectedGray = Color(0xFF7C8B94)
 val WarningAmber = Color(0xFFFFC167)
 val LedOffColor = Color(0xFF2A353D)

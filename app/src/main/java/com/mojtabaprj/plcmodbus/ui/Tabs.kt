@@ -688,6 +688,10 @@ private fun MonitorTagRow(
                 maxLines = 1,
             )
         }
+        if (tag.area == MonitorArea.DI) {
+            InputStateDot(value)
+            Spacer(Modifier.size(8.dp))
+        }
         Column(horizontalAlignment = Alignment.End) {
             Text(
                 value ?: if (hasData) "—" else "…",
