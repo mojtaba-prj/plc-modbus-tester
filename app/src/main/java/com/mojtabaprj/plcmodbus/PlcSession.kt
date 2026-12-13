@@ -278,6 +278,7 @@ class PlcSession private constructor(private val context: Context) {
         address: Int,
         rawValue: String,
         successMessage: String? = null,
+        label: String? = null,
     ) {
         val current = _state.value
         if (!current.connected) {
@@ -301,19 +302,85 @@ class PlcSession private constructor(private val context: Context) {
         _state.update { it.copy(writing = true) }
         scope.launch {
             try {
-                writeHoldingWords(address, words)
+                writeHoldingRangeAware(address, words, label)
                 emit(successMessage ?: "${type.title} در آدرس $address نوشته شد")
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ModbusException) {
+                if (e.exceptionCode == 2) {
+                    clampHoldingWindow()
+                    emit(unsupportedWriteMessage(address, words.size, label))
+                } else {
+                    emit("نوشتن ناموفق: ${e.message}")
+                    if (e.exceptionCode == null) handleConnectionLost(e.message ?: "خطای ارتباط")
+                }
             } catch (e: Exception) {
                 emit("نوشتن ناموفق: ${e.message}")
-                if (e is ModbusException && e.exceptionCode == null) {
-                    handleConnectionLost(e.message ?: "خطای ارتباط")
-                }
             } finally {
                 _state.update { it.copy(writing = false) }
             }
         }
+    }
+
+    /**
+     * A write that reaches outside the holding window learned from polling is
+     * probed first: the PLC may since have been reprogrammed with a larger
+     * MB_HOLD_REG area, in which case the window grows and the write proceeds.
+     * Otherwise the window is clamped and the user gets the exact missing words
+     * instead of a raw Modbus exception.
+     */
+    private suspend fun writeHoldingRangeAware(address: Int, words: List<Int>, label: String?) {
+        val a = addresses
+        val requiredEnd = address + words.size
+        if (address >= a.hrStart && requiredEnd <= a.hrStart + a.hrCount) {
+            writeHoldingWords(address, words)
+            return
+        }
+        val probeStart = minOf(a.hrStart, address)
+        val spanNeeded = requiredEnd - probeStart
+        val maxValid = maxValidCount(PollArea.HR, probeStart, maxOf(spanNeeded, a.hrCount))
+        if (maxValid >= spanNeeded) {
+            val expanded = a.copy(
+                hrBase = SiemensAddress.formatHoldingWord(probeStart).removePrefix("%"),
+                hrCount = spanNeeded,
+            )
+            addresses = expanded
+            onAddressesAdjusted?.invoke(expanded)
+            writeHoldingWords(address, words)
+            return
+        }
+        if (probeStart == a.hrStart && maxValid < a.hrCount) {
+            val clamped = a.copy(hrCount = maxValid)
+            addresses = clamped
+            onAddressesAdjusted?.invoke(clamped)
+        }
+        emit(unsupportedWriteMessage(address, words.size, label))
+    }
+
+    private suspend fun clampHoldingWindow() {
+        val a = addresses
+        if (a.hrCount <= 0) return
+        val maxValid = maxValidCount(PollArea.HR, a.hrStart, a.hrCount)
+        if (maxValid < a.hrCount) {
+            val clamped = a.copy(hrCount = maxValid)
+            addresses = clamped
+            onAddressesAdjusted?.invoke(clamped)
+            _state.update { it.copy(holdingRegisters = emptyList()) }
+        }
+    }
+
+    private fun unsupportedWriteMessage(address: Int, wordCount: Int, label: String?): String {
+        val a = addresses
+        val lastWord = address + wordCount - 1
+        val who = label?.let { "«$it»" } ?: "مقدار"
+        val available = if (a.hrCount > 0) {
+            "PLC فعلی فقط HR${a.hrStart}..HR${a.hrStart + a.hrCount - 1} " +
+                "(%DBW${a.hrStart * 2}..%DBW${(a.hrStart + a.hrCount) * 2 - 2}) را پشتیبانی می‌کند"
+        } else {
+            "هیچ کلمه‌ای در ناحیهٔ Holding پذیرفته نمی‌شود"
+        }
+        return "نوشتن $who ممکن نیست: به HR$address..HR$lastWord نیاز دارد اما $available؛ " +
+            "ناحیهٔ MB_HOLD_REG در TIA را حداقل به ${lastWord + 1} کلمه گسترش دهید و دوباره تلاش کنید."
     }
 
     /**

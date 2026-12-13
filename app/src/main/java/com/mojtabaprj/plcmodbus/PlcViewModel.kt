@@ -282,7 +282,13 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
             emit("نوع داده «${tag.dataType}» برای نوشتن پشتیبانی نمی‌شود")
             return
         }
-        session.writeRegister(type, tag.address, rawValue, "تگ «${tag.name}» نوشته شد")
+        session.writeRegister(
+            type,
+            tag.address,
+            rawValue,
+            successMessage = "تگ «${tag.name}» نوشته شد",
+            label = tag.name,
+        )
     }
 
     fun updateMonitorTag(
