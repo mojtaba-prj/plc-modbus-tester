@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PLC I/O TEST</string>
+    <string name="developer_name">Seyyed Mojtaba Hosseini</string>
+    <string name="developer_email">mojtaba71@gmail.com</string>
+    <string name="developer_github">https://github.com/mojtaba-prj</string>
+</resources>
