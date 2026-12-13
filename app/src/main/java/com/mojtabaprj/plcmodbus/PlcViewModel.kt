@@ -121,6 +121,10 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
                 activeProfileName = active.name,
             ),
         )
+        session.onAddressesAdjusted = { adjusted ->
+            _state.update { it.copy(addresses = adjusted) }
+            persist()
+        }
         viewModelScope.launch {
             session.state.collect { runtime ->
                 _state.update { current ->

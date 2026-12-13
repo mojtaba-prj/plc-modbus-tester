@@ -40,6 +40,34 @@ data class SessionState(
     val pollIntervalMs: Int = 1000,
 )
 
+private enum class PollArea(val title: String) {
+    COIL("خروجی دیجیتال"),
+    DI("ورودی دیجیتال"),
+    IR("ورودی آنالوگ"),
+    HR("Holding Register"),
+}
+
+private fun AddressConfig.countFor(area: PollArea): Int = when (area) {
+    PollArea.COIL -> coilCount
+    PollArea.DI -> diCount
+    PollArea.IR -> irCount
+    PollArea.HR -> hrCount
+}
+
+private fun AddressConfig.startFor(area: PollArea): Int = when (area) {
+    PollArea.COIL -> coilStart
+    PollArea.DI -> diStart
+    PollArea.IR -> irStart
+    PollArea.HR -> hrStart
+}
+
+private fun AddressConfig.withCount(area: PollArea, count: Int): AddressConfig = when (area) {
+    PollArea.COIL -> copy(coilCount = count)
+    PollArea.DI -> copy(diCount = count)
+    PollArea.IR -> copy(irCount = count)
+    PollArea.HR -> copy(hrCount = count)
+}
+
 /**
  * Process-wide Modbus session. It owns the socket and the polling loop so that
  * data keeps flowing while the activity is in background (kept alive by
@@ -80,6 +108,12 @@ class PlcSession private constructor(private val context: Context) {
     private var reconnectJob: Job? = null
     private var manualDisconnect = false
 
+    /** Called when an unsupported area range was clamped to the last valid address. */
+    @Volatile
+    var onAddressesAdjusted: ((AddressConfig) -> Unit)? = null
+
+    private val reportedAreaErrors = mutableSetOf<String>()
+
     @Volatile
     private var fc23Unsupported = false
 
@@ -92,6 +126,7 @@ class PlcSession private constructor(private val context: Context) {
         this.addresses = addresses
         this.pollIntervalMs = pollIntervalMs
         this.autoRefresh = autoRefresh
+        reportedAreaErrors.clear()
         _state.update {
             it.copy(
                 autoRefresh = autoRefresh,
@@ -340,55 +375,142 @@ class PlcSession private constructor(private val context: Context) {
             return false
         }
         val a = addresses
+        val failed = LinkedHashMap<PollArea, ModbusException>()
+
+        suspend fun <T> tryRead(area: PollArea, block: suspend () -> List<T>): List<T>? =
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ModbusException) {
+                if (e.exceptionCode == null) throw e
+                failed[area] = e
+                null
+            }
+
         return try {
             val coils = if (a.coilCount > 0) {
-                client.readCoils(a.coilStart, a.coilCount).toList()
+                tryRead(PollArea.COIL) { client.readCoils(a.coilStart, a.coilCount).toList() }
             } else {
                 emptyList()
             }
             val inputs = if (a.diCount > 0) {
-                client.readDiscreteInputs(a.diStart, a.diCount).toList()
+                tryRead(PollArea.DI) { client.readDiscreteInputs(a.diStart, a.diCount).toList() }
             } else {
                 emptyList()
             }
             val inputRegisters = if (a.irCount > 0) {
-                client.readInputRegisters(a.irStart, a.irCount).toList()
+                tryRead(PollArea.IR) { client.readInputRegisters(a.irStart, a.irCount).toList() }
             } else {
                 emptyList()
             }
             val holdingRegisters = if (a.hrCount > 0) {
-                client.readHoldingRegisters(a.hrStart, a.hrCount).toList()
+                tryRead(PollArea.HR) { client.readHoldingRegisters(a.hrStart, a.hrCount).toList() }
             } else {
                 emptyList()
             }
 
+            val didRead = (a.coilCount > 0 && coils != null) ||
+                (a.diCount > 0 && inputs != null) ||
+                (a.irCount > 0 && inputRegisters != null) ||
+                (a.hrCount > 0 && holdingRegisters != null)
+
             _state.update {
                 it.copy(
-                    coils = coils,
-                    discreteInputs = inputs,
-                    inputRegisters = inputRegisters,
-                    holdingRegisters = holdingRegisters,
-                    hasData = true,
+                    coils = coils ?: it.coils,
+                    discreteInputs = inputs ?: it.discreteInputs,
+                    inputRegisters = inputRegisters ?: it.inputRegisters,
+                    holdingRegisters = holdingRegisters ?: it.holdingRegisters,
+                    hasData = it.hasData || didRead,
                     connected = true,
                     reconnecting = false,
-                    lastUpdate = timestamp(),
+                    lastUpdate = if (didRead) timestamp() else it.lastUpdate,
                 )
+            }
+            if (failed.isNotEmpty()) {
+                handleInvalidAreas(failed, a, showError)
             }
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: ModbusException) {
-            if (e.exceptionCode != null) {
-                if (showError) emit("${e.message} — تنظیمات آدرس‌ها را بررسی کنید")
-                false
-            } else {
-                handleConnectionLost(e.message ?: "خطای ارتباط")
-                false
-            }
+            handleConnectionLost(e.message ?: "خطای ارتباط")
+            false
         } catch (e: Exception) {
             handleConnectionLost(e.message ?: "خطای نامشخص")
             false
         }
+    }
+
+    /**
+     * An exception response for one area does not mean the whole poll failed.
+     * If the PLC rejects the range (code 2) the count is binary-searched down to
+     * the last valid address so polling continues with the largest usable block.
+     */
+    private suspend fun handleInvalidAreas(
+        failed: Map<PollArea, ModbusException>,
+        snapshot: AddressConfig,
+        showError: Boolean,
+    ) {
+        var adjusted = addresses
+        var changed = false
+        failed.forEach { (area, error) ->
+            if (error.exceptionCode != 2) {
+                if (showError && reportedAreaErrors.add(area.name)) {
+                    emit("${area.title}: ${error.message}")
+                }
+                return@forEach
+            }
+            val requested = snapshot.countFor(area)
+            val maxValid = maxValidCount(area, snapshot.startFor(area), requested)
+            if (maxValid < requested) {
+                adjusted = adjusted.withCount(area, maxValid)
+                changed = true
+                reportedAreaErrors.remove(area.name)
+                if (maxValid == 0) {
+                    emit("محدودهٔ ${area.title} روی PLC معتبر نیست؛ این ناحیه غیرفعال شد")
+                } else {
+                    emit(
+                        "محدودهٔ ${area.title} روی PLC کامل پشتیبانی نمی‌شود؛ " +
+                            "تعداد از $requested به $maxValid کاهش یافت",
+                    )
+                }
+            } else if (showError && reportedAreaErrors.add(area.name)) {
+                emit("${area.title}: ${error.message}")
+            }
+        }
+        if (changed) {
+            addresses = adjusted
+            onAddressesAdjusted?.invoke(adjusted)
+        }
+    }
+
+    private suspend fun maxValidCount(area: PollArea, start: Int, requested: Int): Int {
+        if (requested <= 0) return 0
+
+        suspend fun works(count: Int): Boolean = try {
+            when (area) {
+                PollArea.COIL -> client.readCoils(start, count)
+                PollArea.DI -> client.readDiscreteInputs(start, count)
+                PollArea.IR -> client.readInputRegisters(start, count)
+                PollArea.HR -> client.readHoldingRegisters(start, count)
+            }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ModbusException) {
+            if (e.exceptionCode == null) throw e
+            false
+        }
+
+        if (!works(1)) return 0
+        var low = 1
+        var high = requested
+        while (low < high) {
+            val mid = (low + high + 1) / 2
+            if (works(mid)) low = mid else high = mid - 1
+        }
+        return low
     }
 
     private suspend fun refreshHoldingRegisters() {
