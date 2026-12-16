@@ -88,6 +88,7 @@ data class PlcUiState(
     val profiles: List<ProfileSummary> = emptyList(),
     val activeProfileId: String = "",
     val activeProfileName: String = "",
+    val logs: List<LogEntry> = emptyList(),
 )
 
 class PlcViewModel(application: Application) : AndroidViewModel(application) {
@@ -119,6 +120,7 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
                 profiles = summaries(),
                 activeProfileId = active.id,
                 activeProfileName = active.name,
+                logs = session.logs.value,
             ),
         )
         session.onAddressesAdjusted = { adjusted ->
@@ -147,6 +149,11 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             session.events.collect { _events.tryEmit(it) }
+        }
+        viewModelScope.launch {
+            session.logs.collect { entries ->
+                _state.update { it.copy(logs = entries) }
+            }
         }
     }
 
@@ -228,15 +235,21 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
         val unitId = current.config.unitId.toIntOrNull()
 
         if (!IPV4_REGEX.matches(ip)) {
-            emit("آدرس IP معتبر نیست (مثال: 192.168.0.1)")
+            val message = "آدرس IP معتبر نیست (مثال: 192.168.0.1)"
+            log(LogLevel.ERROR, "اتصال ناموفق: $message")
+            emit(message)
             return
         }
         if (port == null || port !in 1..65535) {
-            emit("پورت باید بین 1 تا 65535 باشد")
+            val message = "پورت باید بین 1 تا 65535 باشد"
+            log(LogLevel.ERROR, "اتصال ناموفق: $message")
+            emit(message)
             return
         }
         if (unitId == null || unitId !in 0..255) {
-            emit("Unit ID باید بین 0 تا 255 باشد")
+            val message = "Unit ID باید بین 0 تا 255 باشد"
+            log(LogLevel.ERROR, "اتصال ناموفق: $message")
+            emit(message)
             return
         }
 
@@ -246,6 +259,15 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        session.disconnect()
+    }
+
+    fun clearLog() {
+        session.clearLog()
+    }
+
+    fun shutdown() {
+        log(LogLevel.INFO, "خروج از برنامه")
         session.disconnect()
     }
 
@@ -395,6 +417,7 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }.onFailure {
                 emit("ورود جدول تگ ناموفق: ${it.message}")
+                log(LogLevel.ERROR, "ورود جدول تگ ناموفق: ${it.message}")
             }
         }
     }
@@ -439,6 +462,8 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
         persist()
         session.configureRuntime(profile.addresses, profile.pollIntervalMs, profile.autoRefresh)
         emit("پروفایل «$trimmed» ساخته شد؛ فایل تگ‌های TIA را داخل همین پروفایل وارد کنید")
+        log(LogLevel.INFO, "پروفایل «$trimmed» ساخته و فعال شد")
+        autoConnectActiveProfile()
     }
 
     fun renameProfile(id: String, newName: String) {
@@ -471,22 +496,40 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
             stopConnectionForProfileSwitch()
             applySnapshotToState(next)
             emit("پروفایل حذف شد؛ پروفایل «${next.name}» فعال شد")
+            log(LogLevel.INFO, "پروفایل حذف شد؛ پروفایل «${next.name}» فعال شد")
+            persist()
+            autoConnectActiveProfile()
+            return
         } else {
             _state.update { it.copy(profiles = summaries()) }
             emit("پروفایل حذف شد")
+            log(LogLevel.INFO, "پروفایل حذف شد")
         }
         persist()
     }
 
     fun activateProfile(id: String) {
-        if (id == activeProfileId) return
         val target = profiles.firstOrNull { it.id == id } ?: return
-        persist()
-        activeProfileId = id
-        stopConnectionForProfileSwitch()
-        applySnapshotToState(target)
-        persist()
-        emit("پروفایل «${target.name}» فعال شد")
+        if (id != activeProfileId) {
+            persist()
+            activeProfileId = id
+            stopConnectionForProfileSwitch()
+            applySnapshotToState(target)
+            persist()
+            emit("پروفایل «${target.name}» فعال شد")
+        }
+        autoConnectActiveProfile()
+    }
+
+    private fun autoConnectActiveProfile() {
+        val current = _state.value
+        if (current.connected || current.connecting || current.reconnecting) return
+        log(
+            LogLevel.INFO,
+            "پروفایل «${current.activeProfileName}» انتخاب شد؛ اتصال خودکار به " +
+                "${current.config.ip}:${current.config.port}",
+        )
+        connect()
     }
 
     fun exportProfiles(uri: Uri) {
@@ -502,6 +545,7 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
                 emit("پشتیبان‌گیری انجام شد (${profiles.size} پروفایل)")
             }.onFailure {
                 emit("پشتیبان‌گیری ناموفق: ${it.message}")
+                log(LogLevel.ERROR, "پشتیبان‌گیری ناموفق: ${it.message}")
             }
         }
     }
@@ -522,8 +566,11 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
                 applySnapshotToState(profiles.first { it.id == activeProfileId })
                 persist()
                 emit("بازیابی انجام شد: ${profiles.size} پروفایل")
+                log(LogLevel.INFO, "بازیابی پروفایل‌ها انجام شد: ${profiles.size} پروفایل")
+                autoConnectActiveProfile()
             }.onFailure {
                 emit("بازیابی ناموفق: ${it.message}")
+                log(LogLevel.ERROR, "بازیابی ناموفق: ${it.message}")
             }
         }
     }
@@ -555,13 +602,15 @@ class PlcViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopConnectionForProfileSwitch() {
-        val current = _state.value
-        if (!current.connected && !current.connecting && !current.reconnecting) return
         session.disconnect()
     }
 
     private fun emit(message: String) {
         _events.tryEmit(message)
+    }
+
+    private fun log(level: LogLevel, message: String) {
+        session.log(level, message)
     }
 
     companion object {

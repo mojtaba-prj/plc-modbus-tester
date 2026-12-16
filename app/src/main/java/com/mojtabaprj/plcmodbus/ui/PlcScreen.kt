@@ -1,6 +1,9 @@
 package com.mojtabaprj.plcmodbus.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,6 +27,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -78,7 +82,7 @@ import com.mojtabaprj.plcmodbus.TagArea
 import com.mojtabaprj.plcmodbus.decodeMonitorTag
 import com.mojtabaprj.plcmodbus.tagKey
 
-private val TAB_TITLES = listOf("خروجی", "ورودی", "آنالوگ", "حافظه", "تگ‌ها")
+private val TAB_TITLES = listOf("خروجی", "ورودی", "آنالوگ", "حافظه", "تگ‌ها", "لاگ")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -169,6 +173,15 @@ fun PlcScreen(viewModel: PlcViewModel = viewModel()) {
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Default.Settings, contentDescription = "تنظیمات")
                     }
+                    IconButton(
+                        onClick = {
+                            viewModel.shutdown()
+                            val activity = context.findActivity()
+                            activity?.finishAndRemoveTask() ?: activity?.finish()
+                        },
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "خروج")
+                    }
                 },
             )
         },
@@ -228,7 +241,7 @@ fun PlcScreen(viewModel: PlcViewModel = viewModel()) {
                         onWriteTag = { tag -> writeTagTarget = tag },
                         onEditMonitorTag = { tag -> editTagTarget = tag },
                     )
-                    else -> TagsTab(
+                    4 -> TagsTab(
                         state = state,
                         onImport = {
                             importTagsLauncher.launch(
@@ -245,6 +258,10 @@ fun PlcScreen(viewModel: PlcViewModel = viewModel()) {
                         onToggleCoil = { tag, target -> viewModel.toggleMonitorCoil(tag, target) },
                         onWriteTag = { tag -> writeTagTarget = tag },
                         onEditTag = { tag -> editTagTarget = tag },
+                    )
+                    else -> LogTab(
+                        logs = state.logs,
+                        onClear = viewModel::clearLog,
                     )
                 }
             }
@@ -629,4 +646,13 @@ private fun PlcTabBar(selectedIndex: Int, onSelect: (Int) -> Unit) {
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     }
+}
+
+private fun Context.findActivity(): Activity? {
+    var current: Context = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
 }

@@ -20,9 +20,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class SessionState(
     val connected: Boolean = false,
@@ -85,8 +88,10 @@ class PlcSession private constructor(private val context: Context) {
             }
 
         private const val MAX_RETRY_MS = 30_000L
+        private const val KEY_LOG = "connection_log"
     }
 
+    private val prefs = context.getSharedPreferences("plc_modbus_tester", Context.MODE_PRIVATE)
     private val client = ModbusTcpClient()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -95,6 +100,14 @@ class PlcSession private constructor(private val context: Context) {
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _logs = MutableStateFlow(ConnectionLog.decode(prefs.getString(KEY_LOG, null)))
+    val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+    private val logLock = Any()
+
+    /** Serializes connection establishment and teardown across generation changes. */
+    private val lifecycleMutex = Mutex()
+    private val generation = AtomicLong(0)
 
     private var addresses = AddressConfig()
     private var autoRefresh = true
@@ -116,6 +129,21 @@ class PlcSession private constructor(private val context: Context) {
 
     @Volatile
     private var fc23Unsupported = false
+
+    fun log(level: LogLevel, message: String) {
+        synchronized(logLock) {
+            val updated = ConnectionLog.add(_logs.value, level, message)
+            _logs.value = updated
+            prefs.edit().putString(KEY_LOG, ConnectionLog.encode(updated)).apply()
+        }
+    }
+
+    fun clearLog() {
+        synchronized(logLock) {
+            _logs.value = emptyList()
+            prefs.edit().putString(KEY_LOG, "[]").apply()
+        }
+    }
 
     fun configureRuntime(
         addresses: AddressConfig,
@@ -164,55 +192,74 @@ class PlcSession private constructor(private val context: Context) {
         manualDisconnect = false
         reconnectJob?.cancel()
         reconnectJob = null
+        val gen = generation.incrementAndGet()
         _state.update { it.copy(connecting = true, reconnecting = false) }
+        log(LogLevel.INFO, "تلاش برای اتصال به $ip:$portValue (Unit $unit)")
         scope.launch {
-            try {
-                client.connect(host, port, unitId)
-                if (manualDisconnect) {
-                    client.disconnect()
-                    _state.update { it.copy(connecting = false) }
-                    return@launch
+            val established = try {
+                lifecycleMutex.withLock {
+                    if (generation.get() != gen) return@withLock false
+                    client.connect(host, port, unitId)
+                    if (generation.get() != gen) {
+                        client.disconnect()
+                        return@withLock false
+                    }
+                    _state.update {
+                        it.copy(
+                            connected = true,
+                            connecting = false,
+                            reconnecting = false,
+                            endpoint = "$host:$port",
+                            hasData = false,
+                            lastUpdate = null,
+                        )
+                    }
+                    log(LogLevel.SUCCESS, "اتصال به $host:$port برقرار شد")
+                    emit("اتصال به $host:$port برقرار شد")
+                    true
                 }
-                _state.update {
-                    it.copy(
-                        connected = true,
-                        connecting = false,
-                        reconnecting = false,
-                        endpoint = "$host:$port",
-                        hasData = false,
-                        lastUpdate = null,
-                    )
-                }
-                emit("اتصال به $host:$port برقرار شد")
-                startForegroundServiceSafe()
-                if (pollOnce(showError = true)) startPolling()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(connected = false, connecting = false) }
-                emit(e.message ?: "اتصال ناموفق بود")
+                if (generation.get() == gen) {
+                    _state.update { it.copy(connected = false, connecting = false) }
+                    log(LogLevel.ERROR, "اتصال به $host:$port ناموفق بود: ${e.message ?: "خطای نامشخص"}")
+                    emit(e.message ?: "اتصال ناموفق بود")
+                }
+                return@launch
             }
+            if (!established || generation.get() != gen) return@launch
+            startForegroundServiceSafe()
+            if (pollOnce(showError = true)) startPolling()
         }
     }
 
     fun disconnect() {
+        val current = _state.value
+        val wasActive = current.connected || current.connecting || current.reconnecting
         manualDisconnect = true
+        val gen = generation.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
         stopPolling()
-        scope.launch {
-            client.disconnect()
-            _state.update {
-                it.copy(
-                    connected = false,
-                    connecting = false,
-                    reconnecting = false,
-                    hasData = false,
-                    writing = false,
-                )
-            }
+        _state.update {
+            it.copy(
+                connected = false,
+                connecting = false,
+                reconnecting = false,
+                hasData = false,
+                writing = false,
+            )
+        }
+        if (wasActive) {
+            log(LogLevel.INFO, if (current.reconnecting) "تلاش مجدد اتصال متوقف شد" else "اتصال به PLC قطع شد")
             emit("اتصال قطع شد")
-            PlcPollingService.stop(context)
+        }
+        scope.launch {
+            lifecycleMutex.withLock {
+                if (generation.get() == gen) client.disconnect()
+            }
+            if (generation.get() == gen) PlcPollingService.stop(context)
         }
     }
 
@@ -265,7 +312,9 @@ class PlcSession private constructor(private val context: Context) {
                         )
                     }
                 }
-                emit("نوشتن خروجی ناموفق: ${e.message}")
+                val failMessage = "نوشتن خروجی ناموفق: ${e.message}"
+                emit(failMessage)
+                log(LogLevel.ERROR, "نوشتن خروجی $address ناموفق بود: ${e.message}")
                 if (e is ModbusException && e.exceptionCode == null) {
                     handleConnectionLost(e.message ?: "خطای ارتباط")
                 }
@@ -288,14 +337,19 @@ class PlcSession private constructor(private val context: Context) {
         if (current.writing) return
         if (address !in 0..65535) {
             emit("آدرس رجیستر باید بین 0 تا 65535 باشد")
+            log(LogLevel.WARN, "نوشتن ناموفق: آدرس رجیستر $address خارج از محدوده است")
             return
         }
         val words = RegisterCodec.encode(type, rawValue).getOrElse {
-            emit(it.message ?: "مقدار واردشده نامعتبر است")
+            val message = it.message ?: "مقدار واردشده نامعتبر است"
+            emit(message)
+            log(LogLevel.WARN, "نوشتن ناموفق در آدرس $address: $message")
             return
         }
         if (address + words.size > 65536) {
-            emit("محدوده آدرس از فضای Modbus بیرون می‌زند")
+            val message = "محدوده آدرس از فضای Modbus بیرون می‌زند"
+            emit(message)
+            log(LogLevel.WARN, "نوشتن ناموفق در آدرس $address: $message")
             return
         }
 
@@ -309,13 +363,17 @@ class PlcSession private constructor(private val context: Context) {
             } catch (e: ModbusException) {
                 if (e.exceptionCode == 2) {
                     clampHoldingWindow()
-                    emit(unsupportedWriteMessage(address, words.size, label))
+                    val message = unsupportedWriteMessage(address, words.size, label)
+                    emit(message)
+                    log(LogLevel.WARN, message)
                 } else {
                     emit("نوشتن ناموفق: ${e.message}")
+                    log(LogLevel.ERROR, "نوشتن در آدرس $address ناموفق بود: ${e.message}")
                     if (e.exceptionCode == null) handleConnectionLost(e.message ?: "خطای ارتباط")
                 }
             } catch (e: Exception) {
                 emit("نوشتن ناموفق: ${e.message}")
+                log(LogLevel.ERROR, "نوشتن در آدرس $address ناموفق بود: ${e.message}")
             } finally {
                 _state.update { it.copy(writing = false) }
             }
@@ -437,8 +495,9 @@ class PlcSession private constructor(private val context: Context) {
     }
 
     private suspend fun pollOnce(showError: Boolean): Boolean {
+        val gen = generation.get()
         if (!client.isConnected) {
-            handleConnectionLost("اتصال به PLC برقرار نیست")
+            handleConnectionLost("اتصال به PLC برقرار نیست", gen)
             return false
         }
         val a = addresses
@@ -477,6 +536,7 @@ class PlcSession private constructor(private val context: Context) {
                 emptyList()
             }
 
+            if (generation.get() != gen) return false
             val didRead = (a.coilCount > 0 && coils != null) ||
                 (a.diCount > 0 && inputs != null) ||
                 (a.irCount > 0 && inputRegisters != null) ||
@@ -501,10 +561,10 @@ class PlcSession private constructor(private val context: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: ModbusException) {
-            handleConnectionLost(e.message ?: "خطای ارتباط")
+            handleConnectionLost(e.message ?: "خطای ارتباط", gen)
             false
         } catch (e: Exception) {
-            handleConnectionLost(e.message ?: "خطای نامشخص")
+            handleConnectionLost(e.message ?: "خطای نامشخص", gen)
             false
         }
     }
@@ -524,7 +584,9 @@ class PlcSession private constructor(private val context: Context) {
         failed.forEach { (area, error) ->
             if (error.exceptionCode != 2) {
                 if (showError && reportedAreaErrors.add(area.name)) {
-                    emit("${area.title}: ${error.message}")
+                    val message = "${area.title}: ${error.message}"
+                    emit(message)
+                    log(LogLevel.WARN, message)
                 }
                 return@forEach
             }
@@ -534,16 +596,18 @@ class PlcSession private constructor(private val context: Context) {
                 adjusted = adjusted.withCount(area, maxValid)
                 changed = true
                 reportedAreaErrors.remove(area.name)
-                if (maxValid == 0) {
-                    emit("محدودهٔ ${area.title} روی PLC معتبر نیست؛ این ناحیه غیرفعال شد")
+                val message = if (maxValid == 0) {
+                    "محدودهٔ ${area.title} روی PLC معتبر نیست؛ این ناحیه غیرفعال شد"
                 } else {
-                    emit(
-                        "محدودهٔ ${area.title} روی PLC کامل پشتیبانی نمی‌شود؛ " +
-                            "تعداد از $requested به $maxValid کاهش یافت",
-                    )
+                    "محدودهٔ ${area.title} روی PLC کامل پشتیبانی نمی‌شود؛ " +
+                        "تعداد از $requested به $maxValid کاهش یافت"
                 }
+                emit(message)
+                log(LogLevel.WARN, message)
             } else if (showError && reportedAreaErrors.add(area.name)) {
-                emit("${area.title}: ${error.message}")
+                val message = "${area.title}: ${error.message}"
+                emit(message)
+                log(LogLevel.WARN, message)
             }
         }
         if (changed) {
@@ -590,35 +654,49 @@ class PlcSession private constructor(private val context: Context) {
         }
     }
 
-    private fun handleConnectionLost(reason: String) {
+    private fun handleConnectionLost(reason: String, gen: Long = generation.get()) {
         stopPolling()
-        if (manualDisconnect) return
+        if (manualDisconnect || generation.get() != gen) return
+        if (!_state.value.connected) return
         _state.update {
             it.copy(connected = false, connecting = false, reconnecting = true, hasData = false)
         }
+        log(LogLevel.ERROR, "ارتباط قطع شد: $reason")
         emit("ارتباط قطع شد ($reason)؛ تلاش مجدد خودکار...")
-        scheduleReconnect()
+        scheduleReconnect(gen)
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(gen: Long) {
         if (manualDisconnect) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             var waitMs = 1000L
-            while (isActive && !manualDisconnect) {
+            var attempt = 0
+            var lastLogAt = 0L
+            while (isActive && !manualDisconnect && generation.get() == gen) {
                 delay(waitMs)
-                if (manualDisconnect) return@launch
+                if (manualDisconnect || generation.get() != gen) return@launch
                 try {
-                    client.connect(host, port, unitId)
-                    _state.update {
-                        it.copy(
-                            connected = true,
-                            connecting = false,
-                            reconnecting = false,
-                            hasData = false,
-                            lastUpdate = null,
-                        )
+                    val ok = lifecycleMutex.withLock {
+                        if (manualDisconnect || generation.get() != gen) return@withLock false
+                        client.connect(host, port, unitId)
+                        if (manualDisconnect || generation.get() != gen) {
+                            client.disconnect()
+                            return@withLock false
+                        }
+                        _state.update {
+                            it.copy(
+                                connected = true,
+                                connecting = false,
+                                reconnecting = false,
+                                hasData = false,
+                                lastUpdate = null,
+                            )
+                        }
+                        true
                     }
+                    if (!ok) return@launch
+                    log(LogLevel.SUCCESS, "اتصال مجدد به $host:$port برقرار شد")
                     emit("اتصال مجدد به PLC برقرار شد")
                     startForegroundServiceSafe()
                     startPolling()
@@ -626,6 +704,15 @@ class PlcSession private constructor(private val context: Context) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    attempt++
+                    val now = System.currentTimeMillis()
+                    if (attempt == 1 || now - lastLogAt >= 60_000L) {
+                        lastLogAt = now
+                        log(
+                            LogLevel.WARN,
+                            "تلاش مجدد اتصال به $host:$port ناموفق بود: ${e.message ?: "خطای نامشخص"}",
+                        )
+                    }
                     waitMs = (waitMs * 2).coerceAtMost(MAX_RETRY_MS)
                 }
             }

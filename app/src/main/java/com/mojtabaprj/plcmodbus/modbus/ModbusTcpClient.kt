@@ -68,7 +68,9 @@ class ModbusTcpClient {
     }
 
     suspend fun disconnect() {
-        withContext(Dispatchers.IO) { closeSocket() }
+        requestMutex.withLock {
+            withContext(Dispatchers.IO) { closeSocket() }
+        }
     }
 
     suspend fun readCoils(address: Int, count: Int): BooleanArray =
